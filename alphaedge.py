@@ -185,12 +185,28 @@ def process_telegram_commands():
                         "<b>🤖 AlphaEdge Institutional Engine Telegram Commands</b>\n\n"
                         "• /status — View live bot health, balance, and open position count\n"
                         "• /pnl — View account balance, equity, and floating PnL\n"
+                        "• /news — View live breaking geopolitical/macro headlines & risk radar\n"
                         "• /shadow — View Shadow Tracking performance on EUR/USD, Oil & US30\n"
                         "• /stop_scanner — Pause the scanner\n"
                         "• /start_scanner — Resume the scanner\n"
                         "• /help — Display command menu"
                     )
                     send_telegram_alert(help_reply, allow_on_weekend=True)
+
+                elif cmd in ["/news", "/headlines"]:
+                    try:
+                        from headline_news_monitor import get_headline_monitor
+                        from news_catalyst_engine import NewsCatalystEngine
+                        cal_events = None
+                        try:
+                            cal_engine = NewsCatalystEngine()
+                            cal_events = cal_engine.events
+                        except Exception:
+                            cal_events = None
+                        news_rep = get_headline_monitor().generate_news_report(calendar_events=cal_events)
+                        send_telegram_alert(news_rep, allow_on_weekend=True)
+                    except Exception as news_err:
+                        send_telegram_alert(f"⚠️ Headline Radar Error: {news_err}", allow_on_weekend=True)
 
                 elif cmd in ["/shadow", "/shadow_report"]:
                     try:
@@ -1840,7 +1856,7 @@ if __name__ == "__main__":
     logger.info("  Base 2.5x: Gold 0.05 | Oil 0.12 | US30 0.62 | DE30m 1.12 -> $137.50 TP / $85.00 SL / +$70 BE / $110->$80 Lock")
     logger.info("  Compounding: Equity-Tiered Scaling (+0.5x per +$750 above $2,000) | Daily DD Cap: -$150")
     logger.info("  Session: Mon-Fri 06-19 UTC (09:00-22:59 EAT Continuous) | Anti-Widen SL Guard | Max Conc: 2")
-    logger.info("  Guidance: ForexFactory Real-Time Macro News (USD/EUR, 15m Pre-Freeze) | Friday 20:45 UTC Close")
+    logger.info("  Guidance: ForexFactory Macro News (15m Pre-Freeze) + Live Headline Radar (Alerts & Mon 08:30 EAT Brief)")
     logger.info("=" * 65)
 
     # 1. Send Online Startup Notification to Telegram
@@ -1857,7 +1873,8 @@ if __name__ == "__main__":
         "• <b>TF2 (Pools + M15):</b> PDH/PDL, Asian H/L & Closed H4 H/L Sweeps + Anti-Crash Validation.\n"
         "• <b>TF3 (M5 Precision):</b> 2-Bar Sweep Reclaim & Turn + Anti-Climax Guard.\n"
         "• <b>Profit Shield:</b> BE +$70 (+$5 buffer) | Lock1 +$110→+$80 | Lock2 +$140→+$112.50.\n"
-        "• <b>Hard Shields:</b> Auto Anti-Widen SL Guard | 15m News Pre-Freeze | Max 2 Concurrent | Sat/Sun Muted.\n\n"
+        "• <b>Hard Shields:</b> Auto Anti-Widen SL Guard | 15m News Pre-Freeze | Max 2 Concurrent | Sat/Sun Muted.\n"
+        "• <b>Headline Radar:</b> Live War/Oil/Macro RSS Alerts + Monday 08:30 EAT Pre-Open Brief (/news anytime).\n\n"
         "<b>Status:</b> 🟢 Armed & Waiting for Pure PA Liquidity Sweeps."
     )
     send_telegram_alert(startup_msg)

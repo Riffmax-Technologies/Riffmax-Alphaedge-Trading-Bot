@@ -922,6 +922,15 @@ def run_institutional_cycle():
     except Exception:
         pass
 
+    # Real-time breaking headline monitor & Monday pre-open weekend risk briefing (non-blocking)
+    try:
+        from headline_news_monitor import get_headline_monitor
+        hl_mon = get_headline_monitor()
+        hl_mon.check_monday_preopen_briefing()
+        hl_mon.check_and_send_breaking_alerts()
+    except Exception as _hl_err:
+        logger.debug(f"[Headlines] Cycle check skipped: {_hl_err}")
+
     # Check MT5 history deals to close any trades in analysis log that hit TP/SL
     try:
         sync_closed_trades_from_history()

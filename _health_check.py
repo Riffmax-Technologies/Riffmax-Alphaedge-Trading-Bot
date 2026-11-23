@@ -41,6 +41,7 @@ core_files = [
     "ai_learning.py",
     "m15_trade_analysis_logger.py",
     "news_catalyst_engine.py",
+    "headline_news_monitor.py",
     "backtest_institutional.py",
     "alphaedge.py",
 ]
@@ -256,6 +257,32 @@ news.events = [{
 }]
 cat_de30 = news.get_market_catalyst_status("DE30m")
 check("DE30m maps EUR News", cat_de30.get("state") == "PRE_NEWS_FREEZE", f"state={cat_de30.get('state')}")
+
+print("\n--- 6. Real-Time Headline News Monitor ---")
+import headline_news_monitor as hnm
+fluff_res = hnm.classify_headline("Briton swims length of Strait of Hormuz to highlight environmental cost of war")
+check("Headline fluff filtered", fluff_res is None, f"got={fluff_res}")
+hormuz_res = hnm.classify_headline("Iran threatens Strait of Hormuz blockade after tanker attack as crude oil surges", source="CNBC")
+check(
+    "Hormuz war shock CRITICAL",
+    hormuz_res is not None
+    and hormuz_res["severity"] == "CRITICAL"
+    and hormuz_res["category"] == "WAR_ENERGY"
+    and "USOILm" in hormuz_res["assets"]
+    and "XAUUSDm" in hormuz_res["assets"],
+    f"got={hormuz_res}",
+)
+fed_res = hnm.classify_headline("Federal Reserve delivers surprise emergency rate cut amid bank collapse fears", source="FXStreet")
+check(
+    "Emergency Fed shock CRITICAL",
+    fed_res is not None and fed_res["severity"] == "CRITICAL" and "US30m" in fed_res["assets"],
+    f"got={fed_res}",
+)
+sim_val = hnm._jaccard_similarity(
+    hnm._title_tokens("Iran threatens Strait of Hormuz blockade as oil surges - Reuters"),
+    hnm._title_tokens("Iran threatens Strait of Hormuz blockade while oil surges - CNBC"),
+)
+check("Headline fuzzy dedup", sim_val >= 0.50, f"jaccard={sim_val:.2f}")
 
 print("\n" + "=" * 72)
 if failures:
