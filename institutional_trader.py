@@ -51,6 +51,8 @@ logger = logging.getLogger("AlphaEdge.Institutional")
 
 MAX_DAILY_DRAWDOWN_USD = 150.0
 MAX_CONCURRENT_POSITIONS = 2
+USE_PENDING_STOP_ORDERS = True   # Place BUY_STOP / SELL_STOP (no instant market fills)
+PENDING_ORDER_TTL_SEC = 2700     # Auto-cancel unfilled stop orders after 45 minutes
 _DAILY_DD_ALERT_DATE = None
 
 # Asset Configurations (Pure Price Action 3-TF Engine - Calibrated for $500+ Account)
@@ -641,6 +643,118 @@ def modify_sl(ticket, symbol, new_sl, tp):
         logger.warning(f"Failed to modify SL #{ticket}: {res.comment}")
 
 
+def compute_pending_stop_entry(direction: str, ask: float, bid: float, m5_high: float, m5_low: float,
+                               point: float = 0.001, spread_pts: float = 0.0, stops_level_pts: float = 0.0,
+                               digits: int = 2) -> float:
+    """
+    Compute a valid BUY_STOP / SELL_STOP trigger price beyond the closed M5
+    confirmation candle extreme, respecting broker stops_level and spread.
+    Never fills immediately at market.
+    """
+    spread_px = max(float(ask) - float(bid), float(spread_pts) * float(point), 0.0)
+    stops_px = float(stops_level_pts) * float(point)
+    min_dist = max(stops_px, spread_px * 1.5, 5.0 * float(point))
+    buf = max(spread_px * 0.5, 3.0 * float(point))
+
+    if direction == "BUY":
+        raw_entry = max(float(m5_high) + buf, float(ask) + min_dist)
+    else:
+        raw_entry = min(float(m5_low) - buf, float(bid) - min_dist)
+    return round(raw_entry, int(digits))
+
+
+def cancel_pending_order(ticket: int, symbol: str, reason: str = "") -> bool:
+    """Cancel an unfilled pending stop order."""
+    req = {
+        "action": mt5.TRADE_ACTION_REMOVE,
+        "order": int(ticket),
+        "symbol": symbol,
+    }
+    res = mt5.order_send(req)
+    if res and res.retcode == mt5.TRADE_RETCODE_DONE:
+        logger.info(f"[{symbol}] Cancelled pending order #{ticket} ({reason})")
+        return True
+    logger.warning(f"[{symbol}] Failed to cancel pending #{ticket}: {getattr(res, 'comment', 'ERR')}")
+    return False
+
+
+def manage_pending_orders(dd_blocked: bool = False, fri_late: bool = False):
+    """
+    Expire or cancel bot pending stop orders (magic 20250831) when:
+      - Unfilled for >= PENDING_ORDER_TTL_SEC (45 min)
+      - Daily drawdown hard stop active
+      - Outside symbol session / Friday late cutoff
+      - Pre-news freeze or spike block active
+    """
+    orders = mt5.orders_get() or []
+    now_ts = int(datetime.now(timezone.utc).timestamp())
+    for o in orders:
+        if getattr(o, "magic", 0) != 20250831 or o.symbol not in ASSET_CONFIGS:
+            continue
+        if o.type not in (mt5.ORDER_TYPE_BUY_STOP, mt5.ORDER_TYPE_SELL_STOP):
+            continue
+
+        age_sec = now_ts - int(getattr(o, "time_setup", now_ts))
+        cancel_reason = None
+        if age_sec >= PENDING_ORDER_TTL_SEC:
+            cancel_reason = f"TTL expired ({age_sec // 60}m)"
+        elif dd_blocked:
+            cancel_reason = "Daily DD Guard active"
+        elif fri_late:
+            cancel_reason = "Friday close protection"
+        elif not is_session_active(o.symbol):
+            cancel_reason = "Outside session window"
+        elif NEWS_ENGINE is not None:
+            cat = NEWS_ENGINE.get_market_catalyst_status(o.symbol)
+            if cat.get("state") in ("PRE_NEWS_FREEZE", "NEWS_SPIKE_BLOCK"):
+                cancel_reason = f"News guard ({cat.get('state')})"
+
+        if cancel_reason:
+            cancel_pending_order(o.ticket, o.symbol, cancel_reason)
+
+
+def execute_pending_stop_order(symbol, order_type, lot, entry_price, sl, tp, catalyst_desc="Standard"):
+    """Place a pending BUY_STOP or SELL_STOP order (never fills at market immediately)."""
+    dp = _sym_digits(symbol)
+    o_type = mt5.ORDER_TYPE_BUY_STOP if order_type == "BUY" else mt5.ORDER_TYPE_SELL_STOP
+    stop_label = "BUY_STOP" if order_type == "BUY" else "SELL_STOP"
+
+    req = {
+        "action": mt5.TRADE_ACTION_PENDING,
+        "symbol": symbol,
+        "volume": float(lot),
+        "type": o_type,
+        "price": round(float(entry_price), dp),
+        "sl": round(float(sl), dp),
+        "tp": round(float(tp), dp),
+        "deviation": 20,
+        "magic": 20250831,
+        "comment": "PurePA_3TF_STOP",
+        "type_time": mt5.ORDER_TIME_GTC,
+    }
+    res = mt5.order_send(req)
+    if res and res.retcode == mt5.TRADE_RETCODE_DONE:
+        logger.info(
+            f"[{symbol}] {stop_label} PLACED! Order: #{res.order} | "
+            f"Trigger: {entry_price:.{dp}f} | SL: {sl:.{dp}f} | TP: {tp:.{dp}f} | TTL: {PENDING_ORDER_TTL_SEC // 60}m"
+        )
+        _send_personal(
+            f"⏳ <b>[Pending {stop_label} Placed]</b>\n"
+            f"• <b>Asset:</b> {symbol} ({lot} lot)\n"
+            f"• <b>Trigger Price:</b> {entry_price:.{dp}f}\n"
+            f"• <b>SL:</b> {sl:.{dp}f} | <b>TP:</b> {tp:.{dp}f}\n"
+            f"• <b>Auto-Expiry:</b> {PENDING_ORDER_TTL_SEC // 60} min if not triggered\n"
+            f"• <i>{catalyst_desc}</i>"
+        )
+        return res.order
+    else:
+        logger.error(
+            f"[{symbol}] {stop_label} Failed: {getattr(res, 'comment', 'ERR')} "
+            f"(Retcode: {getattr(res, 'retcode', -1)})"
+        )
+        return None
+
+
 def execute_order(symbol, order_type, lot, sl, tp, catalyst_desc="Standard", news_name="None", ut_stop=0.0, atr=0.0, deal_range_loc=None, rr_ratio=None):
     dp = _sym_digits(symbol)
     tick = mt5.symbol_info_tick(symbol)
@@ -941,6 +1055,13 @@ def run_institutional_cycle():
     eq_scale = get_active_equity_scale()
     dd_blocked, daily_pnl, _, _ = check_daily_drawdown_guard(scale=eq_scale)
 
+    now_dt_cycle = datetime.now(timezone.utc)
+    fri_late_cycle = (now_dt_cycle.weekday() == 4 and (now_dt_cycle.hour > 20 or (now_dt_cycle.hour == 20 and now_dt_cycle.minute >= 30)))
+    try:
+        manage_pending_orders(dd_blocked=dd_blocked, fri_late=fri_late_cycle)
+    except Exception as _pend_err:
+        logger.debug(f"[PendingMgr] Cleanup skipped: {_pend_err}")
+
     for symbol, cfg in ASSET_CONFIGS.items():
         try:
             catalyst = NEWS_ENGINE.get_market_catalyst_status(symbol)
@@ -969,13 +1090,24 @@ def run_institutional_cycle():
             loc_pct = f"{deal_range['location_pct']:.1f}%" if deal_range else "N/A"
 
             all_live_pos = mt5.positions_get() or []
-            total_open_managed = sum(1 for p in all_live_pos if p.symbol in ASSET_CONFIGS)
+            all_live_ord = [
+                o for o in (mt5.orders_get() or [])
+                if getattr(o, "magic", 0) == 20250831 and o.symbol in ASSET_CONFIGS
+            ]
+            total_open_managed = sum(1 for p in all_live_pos if p.symbol in ASSET_CONFIGS) + len(all_live_ord)
             positions = [p for p in all_live_pos if p.symbol == symbol]
+            pending_sym = [o for o in all_live_ord if o.symbol == symbol]
             has_pos = len(positions) > 0
+            has_pending = len(pending_sym) > 0
 
             sym_session_ok = is_session_active(symbol)
             session_tag = "KILLZONE" if sym_session_ok else ("DAILY_DD_STOP" if dd_blocked else "OFF_HOURS")
-            state_str = f"POS({len(positions)})" if has_pos else (f"SETUP({setup.get('direction')})" if setup.get('valid') else "WAIT")
+            if has_pos:
+                state_str = f"POS({len(positions)})"
+            elif has_pending:
+                state_str = f"PEND({len(pending_sym)})"
+            else:
+                state_str = f"SETUP({setup.get('direction')})" if setup.get('valid') else "WAIT"
 
             logger.info(
                 f"[Scanner] {symbol:<7} {curr_price:>8.2f} | H4 Leg: {loc_pct:>6} | {setup.get('ut_bot', 'PA_WAIT'):>10} | {state_str:<10} | {session_tag} (DayPnL ${daily_pnl:+.2f})"
@@ -1014,6 +1146,7 @@ def run_institutional_cycle():
 
             if (
                 has_pos
+                or has_pending
                 or total_open_managed >= MAX_CONCURRENT_POSITIONS
                 or cur_bar_ts == last_exec_ts
                 or (now_ts - last_exec_ts < 3600)
@@ -1045,7 +1178,22 @@ def run_institutional_cycle():
             target_tp_dist = tp_target_usd / dollar_per_pt if dollar_per_pt > 0 else 27.5
             target_sl_dist = max_sl_usd / dollar_per_pt if dollar_per_pt > 0 else 17.0
 
-            order_price = tick.ask if target_dir == "BUY" else tick.bid
+            dp = _sym_digits(symbol)
+            if USE_PENDING_STOP_ORDERS:
+                m5_prev_high = float(m5_rates[-2]['high']) if (m5_rates is not None and len(m5_rates) >= 2) else tick.ask
+                m5_prev_low = float(m5_rates[-2]['low']) if (m5_rates is not None and len(m5_rates) >= 2) else tick.bid
+                pt_sz = sym_info.point if sym_info and sym_info.point > 0 else 0.001
+                spr_pts = sym_info.spread if sym_info else 0.0
+                stp_pts = sym_info.trade_stops_level if sym_info else 0.0
+                order_price = compute_pending_stop_entry(
+                    target_dir, tick.ask, tick.bid, m5_prev_high, m5_prev_low,
+                    point=pt_sz, spread_pts=spr_pts, stops_level_pts=stp_pts, digits=dp,
+                )
+                o_type = mt5.ORDER_TYPE_BUY_STOP if target_dir == "BUY" else mt5.ORDER_TYPE_SELL_STOP
+            else:
+                order_price = tick.ask if target_dir == "BUY" else tick.bid
+                o_type = mt5.ORDER_TYPE_BUY if target_dir == "BUY" else mt5.ORDER_TYPE_SELL
+
             if target_dir == "BUY":
                 sl_price = order_price - target_sl_dist
                 tp_price = order_price + target_tp_dist
@@ -1055,8 +1203,8 @@ def run_institutional_cycle():
 
             # Margin sufficiency check (protects DE30m / multi-trade free margin)
             acc = mt5.account_info()
-            o_type = mt5.ORDER_TYPE_BUY if target_dir == "BUY" else mt5.ORDER_TYPE_SELL
-            req_margin = mt5.order_calc_margin(o_type, symbol, trade_lot, order_price)
+            margin_otype = mt5.ORDER_TYPE_BUY if target_dir == "BUY" else mt5.ORDER_TYPE_SELL
+            req_margin = mt5.order_calc_margin(margin_otype, symbol, trade_lot, order_price)
             if acc and req_margin and req_margin > (acc.margin_free * 0.70):
                 logger.warning(
                     f"[MarginGuard] Skipped {symbol} {trade_lot} lot — required margin ${req_margin:.2f} > 70% free ${acc.margin_free:.2f}"
@@ -1064,22 +1212,31 @@ def run_institutional_cycle():
                 continue
 
             # ── 3. Execute High-Conviction Pure Price Action 3-TF Order ──────
-            dp = _sym_digits(symbol)
             event_name = catalyst.get('event', 'Pure PA Flow')
             pa_tag = setup.get('ut_bot', 'PA_3TF')
             mode_desc = f"Pure PA 3-TF | {pa_tag} | H4 Leg {loc_pct} | {trade_scale:.2f}x"
             deal_loc_desc = f"H4 Swing Leg: {loc_pct}"
             rr_val = round(target_tp_dist / target_sl_dist, 2) if target_sl_dist > 0 else 1.62
 
-            logger.info(
-                f"[PurePA 3-TF] EXECUTING {target_dir} {trade_lot} on {symbol}! "
-                f"Price: {order_price:.{dp}f} | SL: {sl_price:.{dp}f} (-${max_sl_usd:.0f}) | "
-                f"TP: {tp_price:.{dp}f} (+${tp_target_usd:.0f}) | {setup.get('reason')}"
-            )
-
-            if execute_order(symbol, target_dir, trade_lot, sl_price, tp_price, mode_desc, event_name, setup.get('sweep_level', 0.0), 0.0, deal_range_loc=deal_loc_desc, rr_ratio=rr_val):
-                LAST_EXECUTED_BAR[symbol] = cur_bar_ts
-                _save_bar_state(LAST_EXECUTED_BAR)
+            if USE_PENDING_STOP_ORDERS:
+                stop_lbl = "BUY_STOP" if target_dir == "BUY" else "SELL_STOP"
+                logger.info(
+                    f"[PurePA 3-TF] PLACING {stop_lbl} {trade_lot} on {symbol}! "
+                    f"Trigger: {order_price:.{dp}f} | SL: {sl_price:.{dp}f} (-${max_sl_usd:.0f}) | "
+                    f"TP: {tp_price:.{dp}f} (+${tp_target_usd:.0f}) | {setup.get('reason')}"
+                )
+                if execute_pending_stop_order(symbol, target_dir, trade_lot, order_price, sl_price, tp_price, mode_desc):
+                    LAST_EXECUTED_BAR[symbol] = cur_bar_ts
+                    _save_bar_state(LAST_EXECUTED_BAR)
+            else:
+                logger.info(
+                    f"[PurePA 3-TF] EXECUTING {target_dir} {trade_lot} on {symbol}! "
+                    f"Price: {order_price:.{dp}f} | SL: {sl_price:.{dp}f} (-${max_sl_usd:.0f}) | "
+                    f"TP: {tp_price:.{dp}f} (+${tp_target_usd:.0f}) | {setup.get('reason')}"
+                )
+                if execute_order(symbol, target_dir, trade_lot, sl_price, tp_price, mode_desc, event_name, setup.get('sweep_level', 0.0), 0.0, deal_range_loc=deal_loc_desc, rr_ratio=rr_val):
+                    LAST_EXECUTED_BAR[symbol] = cur_bar_ts
+                    _save_bar_state(LAST_EXECUTED_BAR)
 
 
         except Exception as e:

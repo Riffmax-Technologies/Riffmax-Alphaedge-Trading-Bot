@@ -1874,6 +1874,7 @@ if __name__ == "__main__":
         "• <b>TF3 (M5 Precision):</b> 2-Bar Sweep Reclaim & Turn + Anti-Climax Guard.\n"
         "• <b>Profit Shield:</b> BE +$70 (+$5 buffer) | Lock1 +$110→+$80 | Lock2 +$140→+$112.50.\n"
         "• <b>Hard Shields:</b> Auto Anti-Widen SL Guard | 15m News Pre-Freeze | Max 2 Concurrent | Sat/Sun Muted.\n"
+        "• <b>Order Mode:</b> Pending BUY_STOP / SELL_STOP (45m TTL — zero instant market fills).\n"
         "• <b>Headline Radar:</b> Live War/Oil/Macro RSS Alerts + Monday 08:30 EAT Pre-Open Brief (/news anytime).\n\n"
         "<b>Status:</b> 🟢 Armed & Waiting for Pure PA Liquidity Sweeps."
     )

@@ -67,6 +67,11 @@ import m15_trade_analysis_logger as tlog
 print("\n--- 2. Calibrated Asset Specs, Shadow Promotion & Equity Scaling ---")
 check("Daily DD Cap", it.MAX_DAILY_DRAWDOWN_USD == 150.0, f"-${it.MAX_DAILY_DRAWDOWN_USD:.2f}")
 check("Max Concurrent", it.MAX_CONCURRENT_POSITIONS == 2, f"{it.MAX_CONCURRENT_POSITIONS} trades")
+check("Pending Stop Mode", it.USE_PENDING_STOP_ORDERS is True and it.PENDING_ORDER_TTL_SEC == 2700, f"ttl={it.PENDING_ORDER_TTL_SEC}s")
+bs_px = it.compute_pending_stop_entry("BUY", ask=3620.50, bid=3620.30, m5_high=3622.00, m5_low=3617.00, point=0.001, spread_pts=200, stops_level_pts=0, digits=3)
+ss_px = it.compute_pending_stop_entry("SELL", ask=3620.50, bid=3620.30, m5_high=3622.00, m5_low=3617.00, point=0.001, spread_pts=200, stops_level_pts=0, digits=3)
+check("Pending BUY_STOP > ask & m5_high", bs_px > 3622.00 and bs_px > 3620.50, f"buy_stop={bs_px}")
+check("Pending SELL_STOP < bid & m5_low", ss_px < 3617.00 and ss_px < 3620.30, f"sell_stop={ss_px}")
 check("DE30m removed from shadow", "DE30m" not in st.SHADOW_CONFIGS, f"shadow={list(st.SHADOW_CONFIGS.keys())}")
 for sym, expected_lot in [("XAUUSDm", 0.05), ("USOILm", 0.12), ("US30m", 0.62), ("DE30m", 1.12)]:
     cfg = it.ASSET_CONFIGS.get(sym, {})
